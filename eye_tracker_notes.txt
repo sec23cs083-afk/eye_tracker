@@ -1,0 +1,186 @@
+﻿EYE_TRACKER.PY LEARNING NOTE
+==========================
+
+1) QUICK SKETCH (MENTAL MODEL)
+------------------------------
+This script is a real-time eye-controlled mouse system.
+
+High-level pipeline:
+1. Ensure MediaPipe model file exists.
+2. Start webcam capture thread.
+3. Start landmark processing thread.
+4. Calibrate eye point (landmark 468) to screen coordinates.
+5. Enter tracking loop:
+   - Read frame
+   - Get latest landmarks
+   - Detect blink / wink / flick gestures
+   - Map eye point to screen
+   - Smooth and move cursor
+   - Draw overlays and show window
+6. Clean shutdown on q / failsafe / interrupt.
+
+Main behavior:
+- Cursor movement: left iris landmark 468 + calibration mapping + OneEuro + moving average.
+- Single click: single right-eye wink (after short timeout).
+- Double click: double right-eye wink.
+- Click: double blink (both eyes).
+- Win+Tab: upward flick gesture.
+- Pause/Resume: both eyes closed for >2 seconds.
+
+
+2) LIBRARIES, LINKING, AND FUNCTION USAGE
+------------------------------------------
+A) Standard library
+- collections
+  - collections.deque: rolling window smoothing of mapped cursor positions.
+- os
+  - os.path.join / dirname / abspath / isfile: build and check model path.
+- random
+  - random.shuffle: randomize calibration points.
+- sys
+  - sys.exit(1): exit if model download fails.
+- threading
+  - threading.Thread / Lock: camera and landmark processing threads.
+- time
+  - time.time / sleep: FPS timing, gesture timing, cooldowns, pauses.
+- urllib.request
+  - urllib.request.urlretrieve: download model if missing.
+
+B) Third-party library usage
+- cv2 (OpenCV)
+  - Video capture: cv2.VideoCapture, .read, .set
+  - Image conversion/ops: cv2.cvtColor, cv2.flip
+  - UI drawing: cv2.circle, cv2.putText, cv2.rectangle, cv2.addWeighted
+  - Windows: cv2.namedWindow, setWindowProperty, imshow, waitKey, destroyWindow, destroyAllWindows
+- mediapipe as mp + tasks API
+  - mp.Image(...) to package RGB frame
+  - FaceLandmarker.create_from_options(...)
+  - landmarker.detect(mp_image) to get face landmarks
+- numpy as np
+  - arrays, mean, lstsq, corrcoef, linspace, clip, hypot, linalg.norm
+  - used for calibration mapping + geometry + smoothing math
+- pyautogui
+  - screen size: pyautogui.size()
+  - cursor: pyautogui.moveTo(...)
+  - click actions: click(), doubleClick()
+  - hotkeys: hotkey("win", "tab")
+  - safety: FailSafeException handling
+
+C) Internal function/class linkage
+- ensure_model()
+  - uses: os, urllib.request, sys
+  - called by: main()
+- create_face_landmarker()
+  - uses: BaseOptions, FaceLandmarkerOptions, FaceLandmarker
+  - called by: main()
+- detect_landmarks(landmarker, frame_bgr)
+  - uses: cv2, mp.Image, landmarker.detect
+  - called by: ProcessingThread._run()
+- get_landmark_coords / get_landmark_xy / get_iris_center
+  - used by geometry and drawing functions
+- compute_ear(...)
+  - uses get_landmark_coords + np.linalg.norm
+  - called by: main() loop (blink/pause logic)
+- compute_right_wink_ratio(...)
+  - called by: main() loop (wink logic)
+- draw_iris / draw_fps / draw_state_overlay
+  - called by: main() loop (visual overlays)
+- build_linear_mapping / apply_linear_mapping / should_flip_x_axis
+  - called by calibration and tracking for gaze->screen conversion
+- LowPassFilter / OneEuroFilter
+  - instantiated and used in main() for temporal smoothing
+- CameraThread
+  - provides latest frame via separate thread
+  - instantiated/called by main()
+- ProcessingThread
+  - consumes submitted frame and computes landmarks in parallel
+  - instantiated/called by main(); internally calls detect_landmarks()
+- generate_grid_points()
+  - called by run_calibration()
+- run_calibration(...)
+  - uses generate_grid_points, get_landmark_xy, should_flip_x_axis, build_linear_mapping
+  - called by main()
+- main()
+  - orchestrator: setup -> calibration -> tracking loop -> teardown
+
+
+3) FUNCTION RELATION FLOW CHART
+--------------------------------
+(Use this in Notepad as plain-text flowchart.)
+
+[Program Start]
+      |
+      v
+  main()
+      |
+      +--> ensure_model()
+      |
+      +--> create_face_landmarker()
+      |
+      +--> CameraThread.start()
+      |
+      +--> ProcessingThread.start()
+      |
+      +--> run_calibration(cam, processor, screen_w, screen_h)
+      |         |
+      |         +--> generate_grid_points()
+      |         +--> processor.submit(frame)
+      |         +--> processor.get_latest()
+      |         +--> get_landmark_xy(lm, 468)
+      |         +--> should_flip_x_axis(...)
+      |         +--> build_linear_mapping(...)
+      |
+      +--> [Tracking while-loop]
+                |
+                +--> cam.read()
+                +--> processor.submit(frame)
+                +--> processor.get_latest()
+                |
+                +--> if landmarks available:
+                |      +--> compute_ear(left/right)
+                |      +--> compute_right_wink_ratio()
+                |      +--> gesture logic
+                |      |      +--> pyautogui.click/doubleClick/hotkey
+                |      +--> get_landmark_xy(468)
+                |      +--> OneEuroFilter.apply(x,y)
+                |      +--> apply_linear_mapping(...)
+                |      +--> smoothing deque mean
+                |      +--> pyautogui.moveTo(...)
+                |      +--> draw_iris(), draw_state_overlay(), draw_fps()
+                |
+                +--> else:
+                |      +--> draw "No face detected"
+                |
+                +--> cv2.imshow()
+                +--> cv2.waitKey() -> if 'q': break
+      |
+      +--> finally:
+            +--> cam.stop()
+            +--> processor.stop()
+            +--> landmarker.close()
+            +--> cv2.destroyAllWindows()
+
+
+THREAD SUBFLOW
+--------------
+CameraThread._update() (loop)
+  cap.read() -> lock -> update latest frame
+
+ProcessingThread._run() (loop)
+  if new_frame:
+     detect_landmarks(landmarker, frame)
+       -> cv2.cvtColor -> mp.Image -> landmarker.detect
+     lock -> save latest_landmarks + timestamp
+
+
+4) HOW TO READ THIS FILE EFFECTIVELY
+------------------------------------
+Read in this order:
+1. Constants/config section (all thresholds and timings).
+2. main() to understand orchestration.
+3. run_calibration() and mapping functions.
+4. Gesture logic inside tracking loop.
+5. Thread classes (CameraThread, ProcessingThread).
+6. Filter classes (LowPassFilter, OneEuroFilter).
+
+Tip: if behavior is wrong, tune constants first (thresholds, windows, smoothing) before changing algorithm structure.
